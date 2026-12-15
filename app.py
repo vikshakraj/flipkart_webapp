@@ -11,7 +11,7 @@ Run:  python3 app.py
 Open: http://localhost:5050
 """
 
-import os, re, io, json, tempfile, traceback, shutil, datetime, gc
+import os, re, io, json, tempfile, traceback, shutil, datetime, gc, threading
 from collections import defaultdict
 from pathlib import Path
 
@@ -252,8 +252,12 @@ def extract_label_keys(text):
 # ─────────────────────────────────────────────
 import urllib.request as _urllib_req
 
-TELEGRAM_TOKEN     = os.environ.get(
-    'TELEGRAM_TOKEN', '8734907502:AAF2qgG1eILANUS-VxZrUrM6GfudQi71qCc')
+# Bot token: only from the environment (Railway variable TELEGRAM_TOKEN).
+# It used to have a hardcoded default here, which exposed it in this public repo.
+TELEGRAM_TOKEN     = os.environ.get('TELEGRAM_TOKEN', '').strip()
+if not TELEGRAM_TOKEN:
+    print('[Telegram] ERROR: TELEGRAM_TOKEN is not set — Telegram notifications, '
+          'bot commands and the Zenaura relay are disabled until it is set.', flush=True)
 TELEGRAM_OWNER     = 530170157   # Only this chat_id can use commands
 TELEGRAM_API       = f'https://api.telegram.org/bot{TELEGRAM_TOKEN}'
 # To broadcast to a team group later, add the group chat_id here:
@@ -2803,7 +2807,8 @@ TG_RELAY_SECRET = os.environ.get('TG_RELAY_SECRET', '').strip()
 
 # Only methods the dispatch reporter needs. An open method list would let a
 # caller read updates or change the bot's settings.
-TG_RELAY_ALLOWED = {'sendMessage', 'sendDocument', 'getMe'}
+TG_RELAY_FILE_MAX = 20 * 1024 * 1024   # Telegram's own getFile cap
+TG_RELAY_ALLOWED = {'sendMessage', 'sendDocument', 'getMe', 'getFile'}
 
 
 @app.route('/api/tg-relay/<method>', methods=['POST'])
@@ -2815,6 +2820,8 @@ def tg_relay(method):
         return jsonify({'ok': False, 'error': 'bad relay secret'}), 403
     if method not in TG_RELAY_ALLOWED:
         return jsonify({'ok': False, 'error': f'method not allowed: {method}'}), 403
+    if not TELEGRAM_TOKEN:
+        return jsonify({'ok': False, 'error': 'TELEGRAM_TOKEN is not set on this server'}), 503
 
     url = f'{TELEGRAM_API}/{method}'
     try:
@@ -2836,6 +2843,38 @@ def tg_relay(method):
     # (400, no point retrying) from a transient failure (5xx, worth retrying).
     return Response(r.content, status=r.status_code,
                     mimetype=r.headers.get('Content-Type', 'application/json'))
+
+
+@app.route('/api/tg-relay/file/<path:file_path>', methods=['GET'])
+def tg_relay_file(file_path):
+    """Download a file Telegram has already given a file_path for (getFile).
+
+    Telegram serves file bytes from /file/bot<token>/<file_path>, outside the
+    method API, so the generic relay route cannot reach them. Same shared-secret
+    guard; size-capped; path validated so it cannot be bent into another URL.
+    """
+    if not TG_RELAY_SECRET:
+        return jsonify({'ok': False,
+                        'error': 'TG_RELAY_SECRET is not set on this server'}), 503
+    if request.headers.get('X-Relay-Secret', '') != TG_RELAY_SECRET:
+        return jsonify({'ok': False, 'error': 'bad relay secret'}), 403
+    if not TELEGRAM_TOKEN:
+        return jsonify({'ok': False, 'error': 'TELEGRAM_TOKEN is not set on this server'}), 503
+    if '..' in file_path or not re.fullmatch(r'[A-Za-z0-9_\-./]+', file_path):
+        return jsonify({'ok': False, 'error': 'bad file path'}), 400
+    try:
+        import requests as _req
+        r = _req.get(f'https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}',
+                     timeout=60, stream=True)
+        body = r.raw.read(TG_RELAY_FILE_MAX + 1, decode_content=True)
+    except Exception as e:
+        print(f'[TG Relay] file failed: {e}')
+        return jsonify({'ok': False, 'error': f'{type(e).__name__}'}), 502
+    if len(body) > TG_RELAY_FILE_MAX:
+        return jsonify({'ok': False, 'error': 'file too large'}), 413
+    print(f'[TG Relay] file -> {r.status_code} ({len(body)} bytes)')
+    return Response(body, status=r.status_code,
+                    mimetype=r.headers.get('Content-Type', 'application/octet-stream'))
 
 
 
@@ -5342,6 +5381,48 @@ def download(filename):
     return "File not found", 404
 
 
+# Telegram allows ONE webhook per bot and this app owns it (it re-registers on
+# every start), so photos posted in the dispatch group are forwarded from here
+# to the Zenaura Ops Space (missed-label lookup) instead of giving the Space
+# its own webhook. Needs ZENAURA_WEBHOOK_SECRET (= the Space's TG_WEBHOOK_SECRET);
+# the target defaults to ZENAURA_KEEPALIVE_URL + /api/telegram/webhook.
+ZENAURA_WEBHOOK_URL = (os.environ.get('ZENAURA_WEBHOOK_URL', '').strip() or
+                       (os.environ.get('ZENAURA_KEEPALIVE_URL', '').strip().rstrip('/') +
+                        '/api/telegram/webhook' if os.environ.get('ZENAURA_KEEPALIVE_URL', '').strip() else ''))
+ZENAURA_WEBHOOK_SECRET = os.environ.get('ZENAURA_WEBHOOK_SECRET', '').strip()
+
+
+def _forward_photo_to_zenaura(update):
+    """Fire-and-forget: pass photo / image-file messages on to the Space.
+
+    Never raises and never delays the reply to Telegram. The Space does its own
+    chat-ID filtering, so non-dispatch chats are ignored there.
+    """
+    try:
+        if not ZENAURA_WEBHOOK_URL or not ZENAURA_WEBHOOK_SECRET:
+            return
+        msg = update.get('message') or {}
+        doc = msg.get('document') or {}
+        if not (msg.get('photo') or str(doc.get('mime_type', '')).startswith('image/')):
+            return
+        body = {'update_id': update.get('update_id'), 'message': msg}
+
+        def _send():
+            import requests as _req
+            for attempt in (1, 2):      # the Space may be cold on the first try
+                try:
+                    r = _req.post(ZENAURA_WEBHOOK_URL, json=body, timeout=60, headers={
+                        'X-Telegram-Bot-Api-Secret-Token': ZENAURA_WEBHOOK_SECRET})
+                    print(f'[Telegram] photo forwarded to Zenaura -> {r.status_code}')
+                    if r.status_code < 500:
+                        return
+                except Exception as e:
+                    print(f'[Telegram] forward attempt {attempt} failed: {type(e).__name__}')
+        threading.Thread(target=_send, daemon=True).start()
+    except Exception as e:
+        print(f'[Telegram] forward error: {e}')
+
+
 @app.route('/telegram-webhook', methods=['POST'])
 def telegram_webhook():
     """Receive updates from Telegram and handle commands."""
@@ -5352,12 +5433,16 @@ def telegram_webhook():
         text = msg.get('text', '')
         if chat_id and text:
             tg_handle_command(chat_id, text)
+        _forward_photo_to_zenaura(update)
     except Exception as e:
         print(f'[Telegram webhook] error: {e}')
     return jsonify({'ok': True})
 
 def _register_telegram_webhook():
     """Register Railway URL as Telegram webhook on startup."""
+    if not TELEGRAM_TOKEN:
+        print('[Telegram] TELEGRAM_TOKEN is not set — webhook registration skipped')
+        return
     railway_url = os.environ.get('RAILWAY_PUBLIC_DOMAIN') or os.environ.get('RAILWAY_STATIC_URL')
     if not railway_url:
         print('[Telegram] No RAILWAY_PUBLIC_DOMAIN set — webhook not registered (local dev mode)')
