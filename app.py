@@ -252,8 +252,12 @@ def extract_label_keys(text):
 # ─────────────────────────────────────────────
 import urllib.request as _urllib_req
 
-TELEGRAM_TOKEN     = os.environ.get(
-    'TELEGRAM_TOKEN', '8734907502:AAF2qgG1eILANUS-VxZrUrM6GfudQi71qCc')
+# Bot token: only from the environment (Railway variable TELEGRAM_TOKEN).
+# It used to have a hardcoded default here, which exposed it in this public repo.
+TELEGRAM_TOKEN     = os.environ.get('TELEGRAM_TOKEN', '').strip()
+if not TELEGRAM_TOKEN:
+    print('[Telegram] ERROR: TELEGRAM_TOKEN is not set — Telegram notifications, '
+          'bot commands and the Zenaura relay are disabled until it is set.', flush=True)
 TELEGRAM_OWNER     = 530170157   # Only this chat_id can use commands
 TELEGRAM_API       = f'https://api.telegram.org/bot{TELEGRAM_TOKEN}'
 # To broadcast to a team group later, add the group chat_id here:
@@ -2816,6 +2820,8 @@ def tg_relay(method):
         return jsonify({'ok': False, 'error': 'bad relay secret'}), 403
     if method not in TG_RELAY_ALLOWED:
         return jsonify({'ok': False, 'error': f'method not allowed: {method}'}), 403
+    if not TELEGRAM_TOKEN:
+        return jsonify({'ok': False, 'error': 'TELEGRAM_TOKEN is not set on this server'}), 503
 
     url = f'{TELEGRAM_API}/{method}'
     try:
@@ -2852,6 +2858,8 @@ def tg_relay_file(file_path):
                         'error': 'TG_RELAY_SECRET is not set on this server'}), 503
     if request.headers.get('X-Relay-Secret', '') != TG_RELAY_SECRET:
         return jsonify({'ok': False, 'error': 'bad relay secret'}), 403
+    if not TELEGRAM_TOKEN:
+        return jsonify({'ok': False, 'error': 'TELEGRAM_TOKEN is not set on this server'}), 503
     if '..' in file_path or not re.fullmatch(r'[A-Za-z0-9_\-./]+', file_path):
         return jsonify({'ok': False, 'error': 'bad file path'}), 400
     try:
@@ -5432,6 +5440,9 @@ def telegram_webhook():
 
 def _register_telegram_webhook():
     """Register Railway URL as Telegram webhook on startup."""
+    if not TELEGRAM_TOKEN:
+        print('[Telegram] TELEGRAM_TOKEN is not set — webhook registration skipped')
+        return
     railway_url = os.environ.get('RAILWAY_PUBLIC_DOMAIN') or os.environ.get('RAILWAY_STATIC_URL')
     if not railway_url:
         print('[Telegram] No RAILWAY_PUBLIC_DOMAIN set — webhook not registered (local dev mode)')
