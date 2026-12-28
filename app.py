@@ -5384,12 +5384,19 @@ def download(filename):
 # Telegram allows ONE webhook per bot and this app owns it (it re-registers on
 # every start), so photos posted in the dispatch group are forwarded from here
 # to the Zenaura Ops Space (missed-label lookup) instead of giving the Space
-# its own webhook. Needs ZENAURA_WEBHOOK_SECRET (= the Space's TG_WEBHOOK_SECRET);
+# its own webhook. /return in the Zenaura Dispatch group is forwarded the same
+# way so the Space can request a Flipkart return handover code.
+# Needs ZENAURA_WEBHOOK_SECRET (= the Space's TG_WEBHOOK_SECRET);
 # the target defaults to ZENAURA_KEEPALIVE_URL + /api/telegram/webhook.
 ZENAURA_WEBHOOK_URL = (os.environ.get('ZENAURA_WEBHOOK_URL', '').strip() or
                        (os.environ.get('ZENAURA_KEEPALIVE_URL', '').strip().rstrip('/') +
                         '/api/telegram/webhook' if os.environ.get('ZENAURA_KEEPALIVE_URL', '').strip() else ''))
 ZENAURA_WEBHOOK_SECRET = os.environ.get('ZENAURA_WEBHOOK_SECRET', '').strip()
+ZENAURA_DISPATCH_CHAT_ID = -1005826629552
+ZENAURA_BOT_USERNAME = 'zmagic2_bot'
+ZENAURA_RETURN_FAIL_TEXT = (
+    "The return code couldn't be requested. Please try again."
+)
 
 
 def _forward_photo_to_zenaura(update):
@@ -5423,6 +5430,66 @@ def _forward_photo_to_zenaura(update):
         print(f'[Telegram] forward error: {e}')
 
 
+def _chat_id_matches(value, expected):
+    try:
+        return int(value) == int(expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_zenaura_return_command(update):
+    """True only for a new human /return in the Zenaura Dispatch group."""
+    msg = update.get('message')
+    if not isinstance(msg, dict):
+        return False
+    chat = msg.get('chat') or {}
+    if not _chat_id_matches(chat.get('id'), ZENAURA_DISPATCH_CHAT_ID):
+        return False
+    sender = msg.get('from')
+    if not isinstance(sender, dict) or sender.get('is_bot'):
+        return False
+    text = (msg.get('text') or '').strip().lower()
+    return text in ('/return', f'/return@{ZENAURA_BOT_USERNAME}')
+
+
+def _forward_return_to_zenaura(update):
+    """Fire-and-forget: pass a dispatch-group /return on to the Space.
+
+    Never raises and never delays the reply to Telegram. On a failed forward,
+    try to tell the same group that the return code could not be requested.
+    """
+    try:
+        if not _is_zenaura_return_command(update):
+            return
+        chat_id = ((update.get('message') or {}).get('chat') or {}).get('id')
+
+        def _send():
+            import requests as _req
+            ok = False
+            if ZENAURA_WEBHOOK_URL and ZENAURA_WEBHOOK_SECRET:
+                for attempt in (1, 2):      # the Space may be cold on the first try
+                    try:
+                        r = _req.post(ZENAURA_WEBHOOK_URL, json=update, timeout=60, headers={
+                            'X-Telegram-Bot-Api-Secret-Token': ZENAURA_WEBHOOK_SECRET})
+                        print(f'[Telegram] /return forwarded to Zenaura -> {r.status_code}')
+                        if 200 <= r.status_code < 300:
+                            ok = True
+                            break
+                        if r.status_code < 500:
+                            break
+                    except Exception as e:
+                        print(f'[Telegram] /return forward attempt {attempt} failed: {type(e).__name__}')
+            if not ok:
+                try:
+                    _tg_send_message(chat_id, ZENAURA_RETURN_FAIL_TEXT)
+                except Exception as e:
+                    print(f'[Telegram] /return failure reply failed: {e}')
+
+        threading.Thread(target=_send, daemon=True).start()
+    except Exception as e:
+        print(f'[Telegram] /return forward error: {e}')
+
+
 @app.route('/telegram-webhook', methods=['POST'])
 def telegram_webhook():
     """Receive updates from Telegram and handle commands."""
@@ -5434,6 +5501,7 @@ def telegram_webhook():
         if chat_id and text:
             tg_handle_command(chat_id, text)
         _forward_photo_to_zenaura(update)
+        _forward_return_to_zenaura(update)
     except Exception as e:
         print(f'[Telegram webhook] error: {e}')
     return jsonify({'ok': True})
